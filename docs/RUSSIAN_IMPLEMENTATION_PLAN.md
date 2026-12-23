@@ -265,3 +265,57 @@ Flow changes in the per-utterance task:
 | 5 | Hardening (systemd, zram verify, degradation tests) | — | — | — |
 
 Each step independently testable and revertible; never take more than one memory-risky step between `free -h` checks.
+
+---
+
+## Latency Optimization (post-deployment, measured baseline)
+
+**Measured E2E ≈ 20 s** (no zram; timings identical with zram idle — it is not the bottleneck):
+
+| Stage | Measured | Share |
+|---|---|---|
+| Whisper `small` int8, RU utterance (3.4 s audio) | ~3.5–3.9 s | ~18% |
+| Cosmos VLM (frame + EN answer), TTFT 2.74 s | ~3.4–4.2 s | ~20% |
+| CT2 en→ru | 0.3–0.6 s | ~3% |
+| Piper synth + `paplay` playback of ~10 s answer | ~10 s+ | ~50% |
+
+The two real levers are **VLM decode speed** and **answer length / TTS serialization**. Optimizations below are ordered by impact-per-effort. None require new RAM.
+
+### A. llama.cpp server flags (biggest single win on Orin CPU-decode)
+Edit `/etc/systemd/system/cosmos-llama.service` ExecStart, then `daemon-reload && restart`:
+1. `--threads 6` — default thread count on 6-core Orin Nano often over/under-subscribes; pin to physical cores (`taskset -c 0-5` wrapper if needed).
+2. `--cpu-moe` (if this llama-server build supports it for the Qwen2-MoE-style arch; otherwise skip) — no effect on dense 2B, verify before keeping.
+3. `--cont-batching` is default-on with `-np 1`; irrelevant. Instead: **`-c 4096`** — smaller KV cache improves cache locality AND bounds image-token pressure; safe because sandwich requests are short (image 1024 tok + prompt + ~300 tok answer fits easily).
+4. Keep `-ngl 999` (full GPU offload already). If iGPU contention with camera encoding shows up, test `-ngl 24`.
+5. Optional: rebuild/pull llama.cpp ≥ b5xxx with **`--flash-attn on`** — modest prefill win for the 1024-token image prompt.
+6. Reduce `--image-min-tokens 1024` → **`512`**: fewer vision tokens = faster prefill (TTFT). Test answer quality; 512 is usually adequate for "describe/query scene" tasks at 640×480 input.
+
+Expected: VLM 4.2 s → ~2.5–3.5 s; TTFT 2.74 s → ~1.5–2 s with 512 image tokens.
+
+### B. Cap & stream the answer (attacks the 10 s tail directly)
+1. **Limit output length**: add `max_tokens: 150` (≈ 2–3 spoken sentences) to the VLM request body in `process_utterance`, plus a system-prompt instruction: *"Answer in 1–3 short sentences."* This alone cuts E2E ~30–40% since decode time is linear in tokens.
+2. **Sentence-stream to TTS**: don't wait for the full answer. Split the EN response into sentences as they arrive (or post-hoc), translate sentence #1 → synthesize → `paplay` while translating/synthesizing #2. First-audio latency drops from ~8 s to ~4 s even if total time is unchanged.
+3. **Parallelize independent stages**: run the two Whisper passes (`transcribe` for UI + `translate` for VLM) concurrently on separate threads (CT2/faster-whisper releases the GIL during inference), or drop to **one-pass mode** (`ASSISTANT_ONEPASS=1`: only `task="translate"`; UI shows EN transcript or the en→ru back-translation). Saves ~3.5 s per utterance.
+
+### C. STT tuning (free config changes in `app/stt.py` call site)
+- `beam_size=1` is already set ✅ (greedy). Also pass `best_of=1`, `vad_filter=True` (trims silence, shortens decode), `condition_on_previous_text=False` (avoids context carryover cost between segments).
+- If accuracy allows: **Whisper `base` int8 multilingual instead of `small`** — ~2× faster (~1.5–2 s), still solid for RU→en translation of short commands. Keep `small` as fallback env flag `STT_MODEL`.
+
+### D. Pipeline-level
+- **Skip re-translation of short answers client-side?** No — keep server-side; but do send the RU text in the same `token` message so the UI updates at once rather than waiting for playback.
+- Camera frame: send JPEG at quality 70 / native 640×480 (already); llama.cpp downsamples anyway — don't upscale.
+- Warm everything at startup: pre-touch CT2 model, Piper worker, and one dummy VLM request (populates CUDA graphs / page cache) so first user utterance isn't the cold one (+~10 s otherwise).
+
+### Target budget after optimization
+| Stage | Now | Target | How |
+|---|---|---|---|
+| STT | 3.5–3.9 s | 1.5–2 s | one-pass + `base` int8 + vad_filter |
+| VLM | 3.4–4.2 s | 2–3 s | `-c 4096`, 512 img tokens, `--threads 6`, max_tokens 150 |
+| CT2 | 0.3–0.6 s | <0.3 s | warm at boot |
+| First audio out | ~8 s | **~3–4 s** | sentence-streaming TTS |
+| Total to speech end | ~20 s | **~8–11 s** | shorter answers dominate |
+
+**Verification protocol:** same 3.4 s Russian test utterance, 5 runs each config, median per stage, `free -h` gate after llama-server restarts (lower `-c` frees ~0.3–0.5 GiB — can be banked or spent keeping `small`). Rollback = restore previous ExecStart / env flags.
+
+**What NOT to chase:** zram A/B (measured flat), Piper voice choice (all medium voices equal speed), WebSocket framing, uvicorn settings — none are on the critical path.
+
