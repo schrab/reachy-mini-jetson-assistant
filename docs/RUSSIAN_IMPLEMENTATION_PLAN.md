@@ -2,44 +2,47 @@
 
 **Target:** Jetson Orin Nano Super 8GB, JetPack 7.2, Python 3.12
 **Host layout:** cosmos-llama :8090 · minimal chat :8091 · audio chat :8092
-**Constraint:** Cosmos-Reason2-2B is English-only; no RAM for a second large VLM (~2.3 GiB available, no swap).
+**Constraint:** Cosmos-Reason2-2B is English-only; no RAM for a second large VLM. **Available RAM is ~1.6 GiB with both services running (not 2.3 GiB), no swap.** All budgets below use the corrected figure.
 
-**Chosen approach: "Translation Sandwich"**
+**Chosen approach: "Translation Sandwich" (corrected)**
 
 ```
-RU speech ──► Whisper(small, lang=ru) ──► RU text
-                                          │ POST /translate ru→en  (port 8093, CT2 int8)
-                                          ▼
-                                    EN text + camera frame ──► Cosmos :8090
-                                          │
-                                          ▼ EN response
-                                    POST /translate en→ru
-                                          ▼ RU text
-                                    Web UI + Kokoro TTS (voice bf_alpha, lang="b")
+RU speech ──► Whisper multilingual (lang=ru)
+   ├─ task="transcribe" ──► RU text (shown in UI as user transcript)
+   └─ task="translate"  ──► EN text        ← FREE: built into Whisper, zero extra RAM
+                                    │
+              EN text + camera frame ──► Cosmos :8090 (unchanged)
+                                    │ EN response
+              CT2 opus-mt-en-ru int8 (port 8093, single direction only)
+                                    │ RU text
+                    Web UI (`token` WS msg) + Piper ru_RU TTS → paplay
 ```
 
-Cosmos never sees Russian. Whisper and Kokoro already support Russian natively.
-Only the middle hop needs translation, done by two small MarianMT models
-(`opus-mt-ru-en` + `opus-mt-en-ru`, ~61M params each, int8 ≈ 60–80 MB RAM per direction).
+Key corrections vs. the first draft of this plan:
+1. **Kokoro cannot speak Russian.** v1.0 has no ru voice — `bf_alpha` is British English, `ff_siwis` is French; feeding Cyrillic produces English-phoneme gibberish. **TTS = Piper** (`ru_RU-irina-medium` / `ru_RU-dmitri-medium` / `ru_RU-denis-medium`, ~60–100 MB ONNX each, CPU, self-contained phonemization — no espeak-ng CLI needed; note the repo's `libespeak-ng.so.1` is present but the CLI binary is not).
+2. **ru→en needs no model**: faster-whisper's multilingual `task="translate"` does X→en natively. Only **en→ru** requires a CT2 model. This halves translation RAM and removes the `opus-mt-ru-en` conversion entirely.
+3. **Conversion toolchain gap:** `ctranslate2` 4.9.4 is installed, but `torch`/`transformers`/`sentencepiece` are **missing**. Do NOT convert on the Jetson — download **pre-converted CT2 models from HF** (e.g. `Helsinki-NLP/opus-mt-en-ru` has community CT2 mirrors; official fallback is conversion on the PC via `ctranslate2.converters.transformers`, which pulls torch there, then `scp`). The old plan's `--retrieval-scorer bf16` flag doesn't exist — remove it. `sentencepiece` must be pip-installed either way (tokenizer at runtime).
+4. **No `sounddevice`** — playback via existing `paplay` (pulseaudio-utils already installed; PipeWire sinks `alsa_output.platform-sound.analog-stereo`, `reachy_aec_sink` present). Play TTS **before** `mic.resume()` — the loop already pauses the mic during STT/VLM, so no feedback loop.
+5. `app/stt.py` already accepts `language=`/`compute_type="int8"` — STT change is config-level in `run_web_vision_chat_audio.py`. Reuse `app/tts.py`/`app/tts_worker.py` JSON-lines subprocess protocol, swapping the engine to a new `piper_worker.py`.
 
 ---
 
-## Memory Budget Check (must pass before Phase 4)
+## Memory Budget Check (corrected; must pass before Phase 4)
 
 | Component | Est. RAM |
 |---|---|
-| System + Cosmos VLM (`-c 8192`) | ~5.0–5.7 GiB |
-| Audio chat process (Whisper `base.en` → `small`, Silero VAD) | +~300 MB (net after model swap) |
-| Translation server (CT2, both directions, int8) | ~400–500 MB |
-| Kokoro TTS worker (ONNX Runtime CPU) | ~400–700 MB |
-| **Total added** | **~1.1–1.5 GiB** |
+| System + Cosmos VLM (`-c 8192`) + audio chat | current baseline: 5.7 GiB used / **1.6 GiB avail** |
+| Whisper `base.en`(float32) → `small` int8 (+ optional 2nd translate pass) | +~300–400 MB net |
+| en→ru CT2 int8 (server or inline, lazy-loaded) | +~100–200 MB |
+| Piper TTS worker subprocess (ONNX CPU) | +~100–200 MB |
+| **Total added** | **~0.5–0.7 GiB** → leaves ~0.9–1.1 GiB |
 
-Fits in 2.3 GiB available, but headroom shrinks to <1 GiB. Mitigations built into the plan:
-- Reduce Cosmos context `-c 8192` → `-c 4096` if needed (frees several hundred MB of KV allocation even with cache disabled, because slots preallocate).
-- Translation server uses lazy-loading per direction and an idle-unload timer (default 120 s) so peak RSS stays low.
-- Whisper `small` runs on CPU int8 (faster-whisper default path already used).
+Mitigations built into the plan:
+- **zram 2 GiB first** (Phase 0) — cheap insurance against instant OOM kills (no swap currently).
+- If pressure appears: Cosmos `-c 8192` → `-c 4096` (slots preallocate KV), and/or Whisper `small` → `base` multilingual (still supports ru).
+- Single-direction translator loaded lazily; ru→en rides on Whisper (no resident memory beyond the model already loaded).
 
-**Go/No-Go gate after each phase:** `free -h` shows ≥ 800 MiB available AND `curl :8090/health` = 200.
+**Go/No-Go gate after each phase:** `free -h` shows ≥ 500 MiB available AND `curl :8090/health` = 200 AND no `oom-killer` entries in `dmesg`.
 
 ---
 
@@ -53,18 +56,21 @@ Fits in 2.3 GiB available, but headroom shrinks to <1 GiB. Mitigations built int
    git -C ~/reachy-mini-jetson-assistant status   # note any local diffs
    ```
 2. Record baseline memory: `free -h && sudo tegrastats --interval 3000 | head -20` → save to `~/baseline_mem.txt`.
-3. Install system deps:
+3. **zram safety net (recommended, no swap currently):**
    ```bash
-   sudo apt-get install -y espeak-ng          # Kokoro ru phonemization (verify ru data present)
-   python3 -c "import ctypes; ctypes.CDLL('libespeak-ng.so.1')"   # smoke test
+   sudo apt-get install -y zram-tools || sudo modprobe zram && \
+     echo 2G | sudo tee /sys/block/zram0/disksize && \
+     sudo mkswap /dev/zram0 && sudo swapon /dev/zram0
+   free -h   # confirm Swap: 2.0Gi
    ```
-4. Python deps (into the same venv/system env you already use):
+4. Python deps (into the same env you already use):
    ```bash
-   pip install --break-system-packages ctranslate2 sentencepiece kokoro-onnx>=0.4.0 sounddevice
+   pip install --break-system-packages sentencepiece piper-tts
+   # ctranslate2 4.9.4 already installed; do NOT install torch/transformers on the Jetson
    ```
-   Note: `ctranslate2` on JetPack 7.2 — use the CPU build unless a CUDA wheel is available from jetson-ai-lab; CPU int8 is fast enough for short sentences (<150 ms).
+   Note: `ctranslate2` CPU int8 is fast enough for short chat sentences (<150 ms). Piper ships its own ONNX runtime path and phonemizes internally — espeak-ng CLI is not required.
 
-**Exit criteria:** espeak-ng loads; pip installs succeed; baseline saved.
+**Exit criteria:** baseline saved; zram active; `import sentencepiece, piper` succeed.
 
 ---
 
@@ -100,75 +106,60 @@ File: `run_web_vision_chat_audio.py`
 
 ---
 
-## Phase 2 — Translation Server (port 8093) (2–3 h)
+## Phase 2 — en→ru Translation (CT2, single direction) (1–2 h)
 
-New file: `translation_server.py` (FastAPI, single worker, no reload).
+### 2.1 Get the CT2 model onto the Jetson (no torch/transformers on-device)
 
-### 2.1 Prepare CT2 models (one-time, run on the Jetson or convert on PC)
+**Option A (preferred): pre-converted CT2 model from Hugging Face**
 ```bash
 mkdir -p ~/models/ct2
-# Use HF → CTranslate2 converter (transformers installed already)
-python3 -m ctranslate2.converters.transformers \
-  Helsinki-NLP/opus-mt-ru-en \
-  ~/models/ct2/opus-mt-ru-en \
-  --retrieval-scorer bf16 --quantization int8
-python3 -m ctranslate2.converters.transformers \
-  Helsinki-NLP/opus-mt-en-ru \
-  ~/models/ct2/opus-mt-en-ru \
-  --retrieval-scorer bf16 --quantization int8
+# e.g. a community CT2 conversion of Helsinki-NLP/opus-mt-en-ru (search HF for "opus-mt-en-ru ctranslate2")
+huggingface-cli download <repo>/opus-mt-en-ru-ct2 --local-dir ~/models/ct2/opus-mt-en-ru
+# must contain: model.bin, sentencepiece.model (or tokenizer.json+tokenizer_config.json), config.json
 ```
-If direct conversion fails (MarianMT quirks), fallback: download community CT2 int8 conversions from HF (`Weizhichao/opus-mt-*` style mirrors) or convert via the official `ctranslate2` quick-start script with `--model Helsinki-NLP/opus-mt-ru-en`.
 
-### 2.2 Server design
+**Option B (fallback): convert on the Windows/Linux PC, scp over**
+```bash
+# On the PC (has pip + internet, RAM irrelevant there):
+pip install ctranslate2 transformers sentencepiece
+python3 -m ctranslate2.converters.transformers \
+  Helsinki-NLP/opus-mt-en-ru ~/opus-mt-en-ru-ct2 --quantization int8
+scp -r ~/opus-mt-en-ru-ct2 jetson:~/models/ct2/opus-mt-en-ru
+```
+(No `--retrieval-scorer` flag exists in ctranslate2 4.x — do not use it.)
+
+### 2.2 Serving choice: inline vs. server
+
+- **Inline (default):** import `ctranslate2` directly in `run_web_vision_chat_audio.py`. Saves a process (~30–50 MB Python/uvicorn overhead) and an HTTP hop; simpler failure mode. Lazy-load on first en→ru request.
+- **Server (`translation_server.py`, port 8093):** only if you later want ru→en Marian as backup for Whisper's translate task, or want to share translation with other clients. Same code path otherwise.
+
+Inline sketch:
 ```python
-# translation_server.py — key points
-app = FastAPI()
-_models: dict[str, tuple] = {}   # lazy: {"ru2en": (Ctran2Translator, SpmTokenizer)}
-IDLE_TIMEOUT_S = int(os.getenv("TRANS_IDLE_TIMEOUT", "120"))
+import ctranslate2, sentencepiece, threading
+_TRA = None; _SPM = None; _TRA_LOCK = threading.Lock()
 
-@app.post("/translate")
-async def translate(req: TranslateRequest):   # {"text": str, "direction": "ru2en"|"en2ru"}
-    translator, spm = _get(req.direction)     # loads on first use, unloads after idle
-    tokens = spm.encode(req.text.strip()[:1000])          # cap input length
-    out = translator.translate_batch([tokens], beam_size=1, max_batch_tokens=0)[0]["hyp"]
-    return {"text": spm.decode(out), "direction": req.direction}
+def _ensure_en2ru():
+    global _TRA, _SPM
+    with _TRA_LOCK:
+        if _TRA is None:
+            d = os.path.expanduser("~/models/ct2/opus-mt-en-ru")
+            _TRA = ctranslate2.Translator(d, device="cpu", compute_type="int8")
+            _SPM = sentencepiece.SentencePieceProcessor(model_file=f"{d}/sentencepiece.model")
 
-@app.get("/health")   # returns loaded models + RSS
+def tr_en2ru(text: str) -> str:
+    _ensure_en2ru()
+    tokens = _SPM.encode(text.strip()[:1000], out_type=str)
+    hyp = _TRA.translate_batch([tokens], beam_size=1)[0]["hyp"]   # greedy
+    return _SPM.decode(hyp)
 ```
-Implementation notes:
-- Tokenizer: `sentencepiece.SentencePieceProcessor(model_file=f"{dir}/sentencepiece.model")` shipped inside each converted model dir.
-- Load/unload in a background thread; guard with `threading.Lock`; unload sets `_models[dir] = None` and calls `gc.collect()` — keeps steady-state RSS at one-direction cost when idle.
-- `beam_size=1` (greedy) — faster, adequate quality for chat.
-- Single uvicorn worker, `--http wsproto` compatible stack you already have.
-
-### 2.3 systemd unit `/etc/systemd/system/ru-translate.service`
-```ini
-[Unit]
-Description=MarianMT ru<->en translation server (CTranslate2)
-After=network.target
-
-[Service]
-ExecStart=/usr/bin/python3 -m uvicorn translation_server:app \
-  --host 127.0.0.1 --port 8093 --workers 1
-WorkingDirectory=/home/enochroot/reachy-mini-jetson-assistant
-Environment=TRANS_IDLE_TIMEOUT=120
-Restart=on-failure
-MemoryMax=900M
-
-[Install]
-WantedBy=multi-user.target
-```
-`MemoryMax=900M` caps blast radius — OOM kills only this service, not llama-server.
+If using the server variant, keep lazy load + idle-unload timer (`gc.collect()` after unload) and cap the unit with `MemoryMax=600M` so OOM kills the translator, never llama-server.
 
 **Exit criteria:**
 ```bash
-curl -s localhost:8093/translate -H 'content-type: application/json' \
-  -d '{"text":"Привет, что ты видишь на камере?","direction":"ru2en"}'
-# → {"text":"Hello, what do you see on the camera?", ...}
-curl -s localhost:8093/translate -H 'content-type: application/json' \
-  -d '{"text":"The person is wearing a black top.","direction":"en2ru"}'
+python3 -c "from run_web_vision_chat_audio import tr_en2ru as t; print(t('The person is wearing a black top.'))"
+# → «На человеке надета чёрная кофта.» (or equivalent)
+free -h   # ≥ 1.2 GiB still available after load
 ```
-And `free -h` after load: ≥ 1.5 GiB still available.
 
 ---
 
@@ -176,62 +167,64 @@ And `free -h` after load: ≥ 1.5 GiB still available.
 
 File: `run_web_vision_chat_audio.py` (edit the handler that currently does transcript → VLM → token).
 
-```python
-TRANS_URL = os.getenv("TRANSLATE_URL", "http://127.0.0.1:8093/translate")
+With inline CT2 (Phase 2 default), the wrapper is local; keep the HTTP variant only if you chose the server:
 
-def tr(text: str, direction: str) -> str:
+```python
+def tr_en2ru_safe(text: str) -> str:
     try:
-        r = httpx.post(TRANS_URL, json={"text": text, "direction": direction}, timeout=10)
-        r.raise_for_status()
-        return r.json()["text"]
+        return tr_en2ru(text)          # Phase 2 inline function
     except Exception as e:
-        print(f"[trans] {direction} failed: {e}; passing through raw text")
-        return text          # graceful degradation: untranslated but functional
+        print(f"[trans] en2ru failed: {e}; passing through raw text")
+        return text                    # graceful degradation: untranslated but functional
 ```
+(Server variant: same shape via `httpx.post(TRANSLATE_URL, ...)` with `timeout=10`.)
 
 Flow changes in the per-utterance task:
-1. `ru_text = whisper_transcript`
-2. `en_text = tr(ru_text, "ru2en")`
-3. Build VLM prompt in English (keep your existing system prompt; optionally append: *"Answer concisely in plain English text suitable for speech synthesis."* — improves en→ru TTS-readability later).
+1. Transcribe RU: `segments, info = model.transcribe(wav, language="ru", task="transcribe", beam_size=1)` → `ru_text` (for UI display).
+2. Get EN **for free from Whisper**: `model.translate(wav)` (i.e. `task="translate"`) → `en_text`. No Marian ru→en, no extra RAM. (One-pass alternative: only `task="translate"` and skip showing the RU transcript — halves STT latency at the cost of UI transparency.)
+3. Build VLM prompt in English (keep your existing system prompt; append: *"Answer in 2–3 short sentences of plain English suitable for speech synthesis."* — MarianMT handles short clean sentences far better than long rambling ones, and it speeds up Cosmos too).
 4. Send frame + `en_text` to Cosmos :8090 (unchanged code path).
-5. `ru_answer = tr(en_response, "en2ru")`
+5. `ru_answer = tr_en2ru(en_response)` (Phase 2 function; wrap in try/except → passthrough EN on failure).
 6. WebSocket messages:
    ```json
    {"type":"token","text":"<ru_answer>"}
    {"type":"done","en":"<en_response>","ru":"<ru_answer>"}
    ```
-   Keep `token` contract identical so the existing UI works; add a debug toggle in the UI to show the English original.
-7. Add `--lang ru` CLI flag / `ASSISTANT_LANG` env var gating the whole sandwich, so the English pipeline still runs unchanged when unset.
+   Keep `token` contract identical so the existing UI works (it already renders UTF-8/Cyrillic); add a debug toggle to show the English original.
+7. Gate the whole sandwich behind `ASSISTANT_LANG=ru` env var (default `en`), so the current English pipeline runs unchanged when unset.
 
 **Exit criteria:** Speak Russian into the mic → Russian answer appears in the web UI within ~5–8 s total latency. Translation failures degrade to English passthrough, never crash the loop.
 
 ---
 
-## Phase 4 — Russian TTS with Kokoro (2–3 h)
+## Phase 4 — Russian TTS with Piper (2–3 h)
 
-You already have `kokoro-onnx` scaffolding in `app/tts.py` / `app/tts_worker.py` (subprocess JSON-lines worker) — reuse it instead of writing a new one.
+**Kokoro is ruled out** (no Russian voice in v1.0 — see header). Use **Piper**: ONNX VITS, CPU-only, ~60–100 MB voice files, self-contained phonemization, and the repo already contains leftover Piper voice configs (`voices/en_US-lessac-medium*.json`) proving the intended fit.
 
-1. **Voice:** download `voices-v1.0.bin` (already handled by `ensure_kokoro_assets()` in `app/tts.py`). Russian voices in v1.0: **`bf_alpha`** (female), **`ff_siwis`** (female, ru/pl). Start with `bf_alpha`.
-2. **Language code:** Kokoro-onnx uses `"b"` for Bulgarian-family… actually for Russian use the worker arg `--lang b` **only if** your kokoro-onnx version maps `b→ru` phonemes via espeak-ng; verify empirically:
+1. **Voice download** (into `voices/`):
    ```bash
-   python3 -m kokoro_onnx ... # or run app/tts_worker.py --voice bf_alpha --lang b --text "Привет, мир"
-   aplay /tmp/out.wav         # must be intelligible Russian, not gibberish phonemes
+   cd ~/reachy-mini-jetson-assistant/voices
+   V=ru_RU-dmitri-medium   # alternatives: ru_RU-irina-medium, ru_RU-denis-medium
+   for ext in onnx onnx.json; do
+     wget https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/ru/ru_RU/${V#ru_RU-}/$ext -O $V.$ext
+   done
    ```
-   If `b` mispronounces, pin `kokoro-onnx>=0.4` which exposes explicit `lang="ru"`-style mapping, or pre-phonemize with `espeak-ng -v ru -X` yourself and feed IPA to the worker (fallback path).
-3. **Integration in audio chat:** after computing `ru_answer`:
-   - Synthesize in the existing TTS worker subprocess (keeps ONNX Runtime out of the main process's memory space).
-   - Play via `sounddevice` OutputStream (or `paplay`/`aplay` for simplicity).
-   - Also send `{"type":"audio_done"}` over WS so the browser can optionally play too (later; skip initially).
-4. **systemd-less start** (same pattern as your other launchers): extend `start_minimal_audio.sh` with `export ENABLE_TTS=1 TTS_VOICE=bf_alpha TTS_LANG=b`.
-5. **Latency mitigation:** synthesize sentence-by-sentence (split `ru_answer` on `.!?`), play first sentence while synthesizing the rest.
+2. **Worker:** create `piper_worker.py` mirroring `app/tts_worker.py`'s JSON-lines protocol (stdin requests / stdout responses / stderr logs) so `app/tts.py`'s subprocess isolation pattern carries over unchanged — just swap the engine class:
+   ```python
+   from piper import PiperVoice
+   voice = PiperVoice.load(f"voices/{name}.onnx", config_path=f"voices/{name}.onnx.json")
+   # request {"cmd":"synth","text":...} -> respond {"ok":true,"wav_b64":...}
+   # synthesize to a temp WAV (22050 Hz), base64 back to parent
+   ```
+3. **Playback:** write the WAV to `/tmp/tts_XXXX.wav`, then `subprocess.run(["paplay", path])` on the default sink (`alsa_output.platform-sound.analog-stereo`). **No sounddevice needed.** Schedule playback **before `mic.resume()`** — the loop already pauses the mic during STT/VLM, so there is no feedback path; if you ever resume earlier, route to `reachy_aec_sink` instead.
+4. **Integration in audio chat:** after computing `ru_answer`, split on sentence boundaries (`.!?`), synthesize+play sentence-by-sentence (first words audible ~1 s after translation completes). Env flags: `ENABLE_TTS=1 PIPER_VOICE=ru_RU-dmitri-medium`.
+5. **Smoke test before wiring:**
+   ```bash
+   echo "Привет, мир. Я вижу тебя на камере." | piper -m voices/ru_RU-dmitri-medium.onnx -f /tmp/t.wav && paplay /tmp/t.wav
+   ```
+   Must be intelligible Russian.
 
-**Memory watch:** this is the tightest phase. After starting TTS:
-```bash
-free -h                      # want ≥ 500 MiB free
-sudo systemctl status ru-translate cosmos-llama
-journalctl -p err -n 20      # watch for oom-killer mentions: dmesg | grep -i oom
-```
-If pressure appears: switch Cosmos to `-c 4096`, confirm `TRANS_IDLE_TIMEOUT` unloads models, set Whisper to `base` multilingual.
+**Memory watch:** after starting TTS: `free -h` (want ≥ 500 MiB avail), `dmesg | grep -i oom`, `journalctl -p err -n 20`. If pressure appears: Cosmos `-c 4096`, Whisper `small`→`base` multilingual, unload CT2 between utterances (`del translator; gc.collect()`) — en→ru is only needed once per answer, so lazy load/unload keeps steady-state RSS near zero.
 
 **Exit criteria:** Ask in Russian → hear a Russian spoken answer through speakers.
 
@@ -239,15 +232,15 @@ If pressure appears: switch Cosmos to `-c 4096`, confirm `TRANS_IDLE_TIMEOUT` un
 
 ## Phase 5 — Hardening & Ops (1–2 h)
 
-1. **Supervision:** all three services under systemd (`cosmos-llama`, `ru-translate`, plus keep the audio chat as-is or convert to a unit). `Restart=on-failure` everywhere; `MemoryMax` on `ru-translate` and the chat unit.
+1. **Supervision:** `cosmos-llama` stays under systemd; optionally add a `ru-audio-chat.service` unit for the chat (with `MemoryMax=1500M`) instead of the nohup launcher. If the translation-server variant was chosen, give it its own unit with `MemoryMax=600M`. `Restart=on-failure` everywhere.
 2. **Degradation matrix (test each):**
    | Failure | Expected behavior |
    |---|---|
-   | :8093 down | Passthrough untranslated text, log warning |
+   | Translator load/translate fails | Passthrough EN text, log warning |
    | Cosmos down | UI error message, mic/STT keep working |
    | TTS worker crash | Text-only mode continues; worker respawns |
-   | OOM pressure | `MemoryMax` kills translator first, never llama-server |
-3. **Config surface:** env vars `ASSISTANT_LANG`, `STT_MODEL`, `STT_LANG`, `TRANSLATE_URL`, `ENABLE_TTS`, `TTS_VOICE`, `TTS_LANG` — document in README section.
+   | OOM pressure | zram absorbs spike; `MemoryMax` kills translator/TTS worker first, never llama-server |
+3. **Config surface:** env vars `ASSISTANT_LANG`, `STT_MODEL`, `STT_LANG`, `CT2_EN_RU_DIR`, `ENABLE_TTS`, `PIPER_VOICE` — document in README section. Launcher `start_minimal_audio.sh` gains: `export ASSISTANT_LANG=ru STT_MODEL=small ENABLE_TTS=1 PIPER_VOICE=ru_RU-dmitri-medium`.
 4. **Quality tuning knobs:** system prompt tweak ("answer in 2–3 short sentences" — MarianMT handles short clean sentences much better than long rambling ones); revisit `max_new_tokens` on Cosmos.
 5. Log rotation: `logging.maxBytes` or just cron `truncate -s 0` weekly for the two run logs.
 
@@ -257,19 +250,18 @@ If pressure appears: switch Cosmos to `-c 4096`, confirm `TRANS_IDLE_TIMEOUT` un
 
 - **Streaming translation:** split VLM response at sentence boundaries, translate+TTS per sentence → perceived latency drops from ~8 s to ~3 s. Requires changing the "single token message" contract to multiple ordered `token` messages (UI already appends).
 - **Wake word:** openWakeWord/poros "привет мини" (~30 MB) if always-listening becomes annoying.
-- **Swap file as safety net:** 2 GiB zram (`zramctl`) instead of disk swap — protects against instant OOM kills without SSD wear. Cheap insurance; decide after Phase 4 measurements.
 - **Native alternative track:** if translation quality disappoints, evaluate Qwen2.5-VL-3B-Instruct GGUF (Q4_K_M ≈ 2 GB) as a *replacement* for Cosmos — native ru understanding, but retest the `--jinja/--image-min-tokens` recipe and expect slower vision inference. Keep behind a separate systemd unit for A/B.
 
 ---
 
 ## Rollout Order Summary
 
-| # | Deliverable | Port | New RAM | Reversible? |
+| # | Deliverable | Where | New RAM | Reversible? |
 |---|---|---|---|---|
-| 1 | Whisper ru STT | — | +~0 (swap base.en→small int8) | yes, env var |
-| 2 | Translation server | 8093 | +0.4–0.5 GiB | yes, stop unit |
-| 3 | Sandwich wiring in chat | 8092 | +~0 | yes, `ASSISTANT_LANG=en` |
-| 4 | Kokoro ru TTS | — | +0.4–0.7 GiB | yes, `ENABLE_TTS=0` |
-| 5 | Hardening | — | — | — |
+| 1 | Whisper multilingual ru STT (transcribe + translate tasks) | :8092 process | +~0.3–0.4 GiB (base.en f32 → small int8) | yes, env var |
+| 2 | en→ru CT2 model (inline, lazy) | :8092 process | +~0.1–0.2 GiB | yes, passthrough |
+| 3 | Sandwich wiring in chat | :8092 | +~0 | yes, `ASSISTANT_LANG=en` |
+| 4 | Piper ru TTS worker + paplay | subprocess | +~0.1–0.2 GiB | yes, `ENABLE_TTS=0` |
+| 5 | Hardening (systemd, zram verify, degradation tests) | — | — | — |
 
 Each step independently testable and revertible; never take more than one memory-risky step between `free -h` checks.
